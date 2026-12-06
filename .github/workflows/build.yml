@@ -41,6 +41,14 @@ jobs:
           echo "appid=com.j2me.recomp.$(echo "$NAME" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')" >> "$GITHUB_OUTPUT"
           echo "jar=$JAR name=$NAME main=$MAIN"
           if [ ! -f "$JAR" ]; then
+            # fallback: the .jar committed in the repo root, whatever its file name ("diamond rush.jar", "Diamond_Rush.JAR", ...)
+            FOUND="$(find . -maxdepth 1 -type f -iname '*.jar' | head -1)"
+            if [ -n "$FOUND" ]; then
+              echo "'$JAR' not found, using '$FOUND'"
+              cp "$FOUND" "$JAR"
+            fi
+          fi
+          if [ ! -f "$JAR" ]; then
             echo "::error::Game JAR '$JAR' not found. Commit your .jar and set jar/main_class in game.toml."
             exit 1
           fi
