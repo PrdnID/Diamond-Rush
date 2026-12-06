@@ -78,6 +78,12 @@ jobs:
       - name: Fetch SDL2
         run: ./scripts/fetch_sdl.sh
 
+      - name: Drop SDL's sample Android project (its gradle-wrapper.jar fails Gradle's wrapper validation; Java glue is already copied)
+        run: |
+          test -f android/app/src/main/java/org/libsdl/app/SDLActivity.java
+          rm -rf android/app/src/main/cpp/third_party/SDL2/android-project
+          find . -name gradle-wrapper.jar -print -delete
+
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: "17" }
 
