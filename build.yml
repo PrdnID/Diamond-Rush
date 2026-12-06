@@ -1,0 +1,110 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      jar:
+        description: "Path to the game JAR in the repo (default: value from game.toml)"
+        required: false
+        default: ""
+  push:
+    branches: [main]
+    paths:
+      - "folder.zip"
+      - "*.jar"
+      - ".github/workflows/build.yml"
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Extract folder.zip (source + signing/ keystore) into the workspace
+        run: |
+          test -f folder.zip || { echo "::error::folder.zip not found in the repo root"; exit 1; }
+          unzip -q -o folder.zip
+          test -f game.toml && test -d j2me-runtime && test -f signing/keystore.b64 && test -f signing/keystore.properties \
+            || { echo "::error::folder.zip is incomplete (game.toml / j2me-runtime / signing/ missing)"; exit 1; }
+          ls
+
+      - name: Read game.toml
+        id: cfg
+        run: |
+          get() { sed -n '/^\[game\]/,/^\[/p' game.toml | sed -nE "s/^$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" | head -1; }
+          JAR="${{ github.event.inputs.jar }}"; [ -z "$JAR" ] && JAR="$(get jar)"
+          NAME="$(get name)"; MAIN="$(get main_class)"
+          echo "jar=$JAR"   >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "main=$MAIN" >> "$GITHUB_OUTPUT"
+          echo "appid=com.j2me.recomp.$(echo "$NAME" | tr -cd 'a-zA-Z0-9' | tr 'A-Z' 'a-z')" >> "$GITHUB_OUTPUT"
+          echo "jar=$JAR name=$NAME main=$MAIN"
+          if [ ! -f "$JAR" ]; then
+            echo "::error::Game JAR '$JAR' not found. Commit your .jar and set jar/main_class in game.toml."
+            exit 1
+          fi
+
+      - name: Build recomp tool (host)
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake zlib1g-dev
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
+                -DJ2ME_BUILD_RUNTIME=OFF -DJ2ME_BUILD_GAME=OFF -DJ2ME_RUN_RECOMP=OFF
+          cmake --build build-host --target j2me_recomp_tool -j"$(nproc)"
+
+      - name: Recompile JAR → C++
+        run: |
+          mkdir -p recomp_out
+          build-host/j2me-recomp/j2me_recomp_tool \
+            --jar "${{ steps.cfg.outputs.jar }}" \
+            --main "${{ steps.cfg.outputs.main }}" \
+            --toml game.toml --output recomp_out
+          ls recomp_out | head -50
+
+      - name: Generate per-game entry (game_main.cpp from game.toml)
+        run: python3 scripts/gen_game_main.py game.toml recomp_out android/app/src/main/cpp/game_main.cpp
+
+      - name: Package JAR resources as APK assets
+        run: scripts/pack_assets.sh "${{ steps.cfg.outputs.jar }}"
+
+      - name: Fetch SDL2
+        run: ./scripts/fetch_sdl.sh
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+
+      - name: Install Android SDK/NDK pieces
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "build-tools;34.0.0" \
+            "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.7" }
+
+      - name: Extract keystore (signing/keystore.b64 -> android/app/release.keystore)
+        run: |
+          test -f signing/keystore.b64 && test -f signing/keystore.properties || { echo "::error::signing/keystore.b64 or keystore.properties missing"; exit 1; }
+          base64 -d signing/keystore.b64 > android/app/release.keystore
+          test -s android/app/release.keystore
+          keytool -list -keystore android/app/release.keystore \
+            -storepass "$(sed -n 's/^storePassword=//p' signing/keystore.properties)" | grep -q PrivateKeyEntry
+
+      - name: Build signed APK
+        working-directory: android
+        env:
+          GAME_NAME: ${{ steps.cfg.outputs.name }}
+          GAME_APP_ID: ${{ steps.cfg.outputs.appid }}
+        run: gradle --no-daemon assembleRelease
+
+      - name: Verify signature and rename APK
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+          cp "$APK" "${{ steps.cfg.outputs.name }}.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.cfg.outputs.name }}-apk
+          path: ${{ steps.cfg.outputs.name }}.apk
